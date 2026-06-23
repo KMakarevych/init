@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# Deploy GitLab Runner as docker compose stack.
+# Deploy GitLab Runner as docker/podman compose stack.
 # Creates a runner via /user/runners (new auth-token workflow) and writes
 # ~/docker/gitlab-runner/compose.yml with the obtained authentication token.
 #
@@ -16,11 +16,13 @@
 #   RUNNER_TAGS         — comma-separated, default: docker
 #   RUNNER_LOCKED       — true|false (default: false)
 #   RUNNER_RUN_UNTAGGED — true|false (default: true)
+#   CONTAINER_RUNTIME   — docker | podman (default: auto-detect, installs docker if neither found)
 
 set -euo pipefail
 
-readonly COMPOSE_DIR="${HOME}/docker/gitlab-runner"
-readonly COMPOSE_FILE="${COMPOSE_DIR}/compose.yml"
+COMPOSE_DIR=""
+COMPOSE_FILE=""
+CONTAINER_CMD=""
 
 SUDO=""
 [ "$(id -u)" -ne 0 ] && SUDO="sudo"
@@ -39,62 +41,165 @@ detect_distro() {
 }
 
 install_base_packages() {
-  log "Installing base packages: jq, curl"
-  local pkgs=(jq curl)
+  local missing=()
+  command -v curl >/dev/null 2>&1 || missing+=(curl)
+  command -v jq   >/dev/null 2>&1 || missing+=(jq)
+
+  if [ ${#missing[@]} -eq 0 ]; then
+    log "curl and jq already installed, skipping"
+    return
+  fi
+
+  log "Installing missing packages: ${missing[*]}"
 
   case "$DISTRO" in
     ubuntu|debian|linuxmint|pop)
       $SUDO apt-get update -qq
-      $SUDO DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "${pkgs[@]}"
+      $SUDO DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "${missing[@]}"
       ;;
     fedora|rhel|centos|rocky|almalinux|ol)
-      $SUDO dnf install -y -q "${pkgs[@]}"
+      $SUDO dnf install -y -q "${missing[@]}"
       ;;
     arch|manjaro|cachyos|endeavouros)
-      $SUDO pacman -Sy --noconfirm --needed "${pkgs[@]}"
+      $SUDO pacman -Sy --noconfirm --needed "${missing[@]}"
       ;;
     opensuse*|sles)
-      $SUDO zypper --non-interactive install "${pkgs[@]}"
+      $SUDO zypper --non-interactive install "${missing[@]}"
       ;;
     alpine)
-      $SUDO apk add --no-cache "${pkgs[@]}"
+      $SUDO apk add --no-cache "${missing[@]}"
       ;;
     *)
-      # fallback for derivatives via ID_LIKE
       case "$DISTRO_LIKE" in
-        *debian*)  $SUDO apt-get update -qq && $SUDO apt-get install -y -qq "${pkgs[@]}" ;;
-        *rhel*|*fedora*) $SUDO dnf install -y -q "${pkgs[@]}" ;;
-        *arch*)    $SUDO pacman -Sy --noconfirm --needed "${pkgs[@]}" ;;
-        *suse*)    $SUDO zypper --non-interactive install "${pkgs[@]}" ;;
-        *)         err "Unsupported distro: $DISTRO ($DISTRO_LIKE)" ;;
+        *debian*)        $SUDO apt-get update -qq && $SUDO apt-get install -y -qq "${missing[@]}" ;;
+        *rhel*|*fedora*) $SUDO dnf install -y -q "${missing[@]}" ;;
+        *arch*)          $SUDO pacman -Sy --noconfirm --needed "${missing[@]}" ;;
+        *suse*)          $SUDO zypper --non-interactive install "${missing[@]}" ;;
+        *)               err "Unsupported distro: $DISTRO ($DISTRO_LIKE)" ;;
       esac
       ;;
   esac
 }
 
-install_docker() {
-  if command -v docker >/dev/null 2>&1; then
-    log "Docker already installed: $(docker --version)"
-  else
-    case "$DISTRO" in
-      arch|manjaro|cachyos|endeavouros)
-        log "Installing docker + compose plugin via pacman"
-        $SUDO pacman -S --noconfirm --needed docker docker-compose
+_install_docker() {
+  case "$DISTRO" in
+    arch|manjaro|cachyos|endeavouros)
+      log "Installing docker + compose plugin via pacman"
+      $SUDO pacman -S --noconfirm --needed docker docker-compose
+      ;;
+    *)
+      log "Installing Docker via https://get.docker.com"
+      curl -fsSL https://get.docker.com | $SUDO sh
+      ;;
+  esac
+  CONTAINER_CMD="docker"
+}
+
+_install_podman() {
+  log "Installing Podman"
+  case "$DISTRO" in
+    ubuntu|debian|linuxmint|pop)
+      $SUDO apt-get update -qq
+      $SUDO DEBIAN_FRONTEND=noninteractive apt-get install -y -qq podman
+      ;;
+    fedora|rhel|centos|rocky|almalinux|ol)
+      $SUDO dnf install -y -q podman podman-compose
+      ;;
+    arch|manjaro|cachyos|endeavouros)
+      $SUDO pacman -S --noconfirm --needed podman podman-compose
+      ;;
+    opensuse*|sles)
+      $SUDO zypper --non-interactive install podman
+      ;;
+    alpine)
+      $SUDO apk add --no-cache podman
+      ;;
+    *)
+      case "$DISTRO_LIKE" in
+        *debian*)        $SUDO apt-get update -qq && $SUDO apt-get install -y -qq podman ;;
+        *rhel*|*fedora*) $SUDO dnf install -y -q podman podman-compose ;;
+        *arch*)          $SUDO pacman -S --noconfirm --needed podman podman-compose ;;
+        *suse*)          $SUDO zypper --non-interactive install podman ;;
+        *)               err "Unsupported distro: $DISTRO ($DISTRO_LIKE)" ;;
+      esac
+      ;;
+  esac
+  CONTAINER_CMD="podman"
+}
+
+detect_or_install_container_runtime() {
+  local preferred="${CONTAINER_RUNTIME:-}"
+
+  if [ -n "$preferred" ]; then
+    case "$preferred" in
+      docker)
+        if command -v docker >/dev/null 2>&1; then
+          log "Docker already installed: $(docker --version)"
+          CONTAINER_CMD="docker"
+        else
+          _install_docker
+        fi
+        ;;
+      podman)
+        if command -v podman >/dev/null 2>&1; then
+          log "Podman already installed: $(podman --version)"
+          CONTAINER_CMD="podman"
+        else
+          _install_podman
+        fi
         ;;
       *)
-        log "Installing Docker via https://get.docker.com"
-        curl -fsSL https://get.docker.com | $SUDO sh
+        err "Invalid CONTAINER_RUNTIME: $preferred (use 'docker' or 'podman')"
         ;;
     esac
+  else
+    if command -v docker >/dev/null 2>&1; then
+      log "Docker already installed: $(docker --version)"
+      CONTAINER_CMD="docker"
+    elif command -v podman >/dev/null 2>&1; then
+      log "Podman already installed: $(podman --version)"
+      CONTAINER_CMD="podman"
+    else
+      log "No container runtime found, installing Docker"
+      _install_docker
+    fi
   fi
 
-  if command -v systemctl >/dev/null 2>&1; then
-    $SUDO systemctl enable --now docker
-  fi
+  COMPOSE_DIR="${HOME}/${CONTAINER_CMD}/gitlab-runner"
+  COMPOSE_FILE="${COMPOSE_DIR}/compose.yml"
 
-  # quick sanity check
-  docker compose version >/dev/null 2>&1 \
-    || warn "docker compose plugin not found; install docker-compose-plugin manually"
+  if [ "$CONTAINER_CMD" = "docker" ]; then
+    if command -v systemctl >/dev/null 2>&1; then
+      $SUDO systemctl enable --now docker
+    fi
+    docker compose version >/dev/null 2>&1 \
+      || warn "docker compose plugin not found; install docker-compose-plugin manually"
+  else
+    if command -v systemctl >/dev/null 2>&1; then
+      if [ "$(id -u)" -eq 0 ]; then
+        $SUDO systemctl enable --now podman.socket 2>/dev/null || true
+      else
+        systemctl --user enable --now podman.socket 2>/dev/null || true
+      fi
+    fi
+    podman compose version >/dev/null 2>&1 \
+      || command -v podman-compose >/dev/null 2>&1 \
+      || warn "podman compose not available; install podman-compose: pip3 install podman-compose"
+  fi
+}
+
+_container_compose() {
+  if [ "$CONTAINER_CMD" = "podman" ]; then
+    if podman compose version >/dev/null 2>&1; then
+      podman compose "$@"
+    elif command -v podman-compose >/dev/null 2>&1; then
+      podman-compose "$@"
+    else
+      err "No podman compose support found. Install: pip3 install podman-compose"
+    fi
+  else
+    $SUDO docker compose "$@"
+  fi
 }
 
 prompt_pat() {
@@ -181,6 +286,17 @@ write_compose() {
     cp "$COMPOSE_FILE" "$backup"
   fi
 
+  local socket_path
+  if [ "$CONTAINER_CMD" = "podman" ]; then
+    if [ "$(id -u)" -eq 0 ]; then
+      socket_path="/run/podman/podman.sock"
+    else
+      socket_path="/run/user/$(id -u)/podman/podman.sock"
+    fi
+  else
+    socket_path="/var/run/docker.sock"
+  fi
+
   cat > "$COMPOSE_FILE" <<EOF
 configs:
   config.toml:
@@ -204,7 +320,7 @@ services:
     restart: always
     network_mode: host
     volumes:
-      - /var/run/docker.sock:/var/run/docker.sock
+      - ${socket_path}:/var/run/docker.sock
     configs:
       - source: config.toml
         target: /etc/gitlab-runner/config.toml
@@ -214,15 +330,15 @@ EOF
 }
 
 start_stack() {
-  log "Starting docker compose stack"
-  ( cd "$COMPOSE_DIR" && $SUDO docker compose up -d )
-  log "Done. Tail logs: sudo docker logs -f gitlab-runner"
+  log "Starting ${CONTAINER_CMD} compose stack"
+  ( cd "$COMPOSE_DIR" && _container_compose up -d )
+  log "Done. Tail logs: ${SUDO} ${CONTAINER_CMD} logs -f gitlab-runner"
 }
 
 main() {
   detect_distro
   install_base_packages
-  install_docker
+  detect_or_install_container_runtime
   prompt_pat
   resolve_params
   create_runner
